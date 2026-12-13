@@ -18,6 +18,7 @@ from collections import OrderedDict
 from ctypes import wintypes as W
 
 import comtypes
+import pywintypes
 import win32api
 import win32con
 import win32gui
@@ -25,10 +26,20 @@ import win32process
 from PIL import Image, ImageDraw, ImageFont
 
 from . import diag
-from .config import CREDIT, REPOSITORY_URL
-from .art import credit_layout, charge_art, cue_art, guide_art, pocket_art, pocket_particles, table_art, white_art
-from .art import round_actions_art, round_actions_layout
+from .art import (
+    charge_art,
+    credit_layout,
+    cue_art,
+    guide_art,
+    pocket_art,
+    pocket_particles,
+    round_actions_art,
+    round_actions_layout,
+    table_art,
+    white_art,
+)
 from .balls import MAX_BALLS, ball_summary, fill_sources, priority_order
+from .config import CREDIT, REPOSITORY_URL
 from .display import dpi_context, monitors, window_dpi
 from .shell import ShellDesktop
 from .table import MIN_SHOT_CHARGE, BilliardsMotion
@@ -108,8 +119,27 @@ def _bitmap_image(bitmap):
         win32gui.DeleteDC(dc)
 
 
-def desktop_listview():
-    """Choose a full-size icon list owned by the desktop's Explorer process."""
+def _desktop_work_area(work, bounds, dpi=0):
+    """Clip to the drawable desktop. Only a Shell-confirmed view gets an edge allowance."""
+    left, top, right, bottom = work
+    x0, y0, x1, y1 = bounds
+    clipped = max(left, x0), max(top, y0), min(right, x1), min(bottom, y1)
+    if clipped == work:
+        return work
+    if not dpi or clipped[0] >= clipped[2] or clipped[1] >= clipped[3]:
+        return None
+    # A client area can lose a scrollbar or a rounding pixel at the screen edge.
+    metric = ctypes.windll.user32.GetSystemMetricsForDpi
+    missing_width = (clipped[0] - left) + (right - clipped[2])
+    missing_height = (clipped[1] - top) + (bottom - clipped[3])
+    if (missing_width <= metric(win32con.SM_CXVSCROLL, dpi)
+            and missing_height <= metric(win32con.SM_CYHSCROLL, dpi)):
+        return clipped
+    return None
+
+
+def desktop_listview(view_hwnd=None):
+    """Use the Shell's desktop view when known, otherwise require full coverage."""
     user32 = ctypes.windll.user32
     user32.GetShellWindow.argtypes = []
     user32.GetShellWindow.restype = W.HWND
@@ -117,24 +147,37 @@ def desktop_listview():
     if not desktop:
         raise RuntimeError('找不到 Windows 桌面窗口，请等待桌面加载完成后重试。')
     shell_pid = win32process.GetWindowThreadProcessId(desktop)[1]
-    primary = next(m[2] for m in monitors() if m[4])
-    found = []
+    primary, dpi = next(m[2:4] for m in monitors() if m[4])
+    found = {}
+    clients = {}
 
-    def covers_primary(hwnd):
-        left, top, right, bottom = win32gui.GetClientRect(hwnd)
-        x0, y0 = win32gui.ClientToScreen(hwnd, (left, top))
-        x1, y1 = win32gui.ClientToScreen(hwnd, (right, bottom))
-        return x0 <= primary[0] < primary[2] <= x1 and y0 <= primary[1] < primary[3] <= y1
+    def covers_primary(hwnd, confirmed):
+        if win32process.GetWindowThreadProcessId(hwnd)[1] != shell_pid:
+            return False
+        origin = win32gui.ClientToScreen(hwnd, (0, 0))
+        bounds = map_rect(win32gui.GetClientRect(hwnd), origin, (0, 0))
+        clients[hwnd] = bounds
+        return _desktop_work_area(primary, bounds, dpi if confirmed else 0) is not None
 
     def visit(hwnd, _):
-        if win32gui.GetClassName(hwnd) == 'SHELLDLL_DefView' and covers_primary(hwnd):
+        # Never hide a different view while Explorer rebuilds the active desktop.
+        if view_hwnd and hwnd != view_hwnd:
+            return True
+        confirmed = hwnd == view_hwnd
+        if win32gui.GetClassName(hwnd) == 'SHELLDLL_DefView' and covers_primary(hwnd, confirmed):
             child = 0
             while True:
                 child = win32gui.FindWindowEx(hwnd, child, 'SysListView32', None)
                 if not child:
                     break
-                if covers_primary(child):
-                    found.append((hwnd, child))
+                if not covers_primary(child, confirmed):
+                    continue
+                try:
+                    count = listview_count(child)
+                    if count > 0:
+                        found[hwnd, child] = bool(win32gui.IsWindowVisible(child)), count
+                except win32gui.error as error:
+                    diag.log(f'desktop list unavailable: hwnd={child} winerror={error.winerror}')
         return True
 
     def top(hwnd, _):
@@ -146,17 +189,19 @@ def desktop_listview():
         return True
 
     with dpi_context(-4):
-        win32gui.EnumWindows(top, None)
+        for attempt in range(5):
+            clients.clear()
+            win32gui.EnumWindows(top, None)
+            if found:
+                break
+            if attempt < 4:
+                time.sleep(.15)
     if not found:
+        diag.log(f'desktop selection failed: shell_pid={shell_pid} view={view_hwnd} '
+                 f'work={primary} dpi={dpi} clients={clients}')
         raise RuntimeError('找不到覆盖主屏幕的 Explorer 桌面图标窗口，请确认 Windows 桌面已加载。')
 
-    def score(pair):
-        try:
-            return bool(win32gui.IsWindowVisible(pair[1])), listview_count(pair[1])
-        except win32gui.error:
-            return False, 0
-
-    chosen = max(found, key=score)
+    chosen = max(found, key=found.get)
     diag.log(f'desktop selection: shell_pid={shell_pid} candidates={found} chosen={chosen}')
     return chosen
 
@@ -374,7 +419,15 @@ class BilliardsOverlay:
         self.white_texture = None
         self.white_requests = queue.SimpleQueue()
         self.white_position = None
-        self.parent, self.listview = desktop_listview()
+        try:
+            view_hwnd = desktop.shellview.GetWindow()
+        except pywintypes.com_error as error:
+            diag.log(f'desktop view handle unavailable: HRESULT={error.hresult & 0xffffffff:08X}')
+            view_hwnd = None
+        self.parent, self.listview = desktop_listview(view_hwnd)
+        self.was_visible = win32gui.IsWindowVisible(self.listview)
+        if not self.was_visible:
+            raise RuntimeError('桌面图标当前已隐藏，请先在桌面菜单中显示图标。')
         self.geometry = desktop.get_geometry()
         self.monitor_state = monitors()
         self.monitor_checked = 0.0
@@ -388,13 +441,13 @@ class BilliardsOverlay:
         self.rects = [[map_rect(rect, list_origin, parent_origin) for rect in pair] for _, pair in chosen]
         primary = next(m for m in self.monitor_state if m[4])
         self.primary_screen = primary[1]
-        self.primary_work = primary[2]
-        self.primary_bounds = map_rect(primary[2], (0, 0), parent_origin)
-        self.charge_font = _load_font(max(12, round(14 * primary[3] / 96)))
-        left, top, right, bottom = win32gui.GetClientRect(self.parent)
-        x0, y0, x1, y1 = self.primary_bounds
-        if not (left <= x0 < x1 <= right and top <= y0 < y1 <= bottom):
+        # Only the parent hosts the game layers. List-view coordinates were mapped above.
+        bounds = map_rect(win32gui.GetClientRect(self.parent), parent_origin, (0, 0))
+        self.primary_work = _desktop_work_area(primary[2], bounds, primary[3] if self.parent == view_hwnd else 0)
+        if self.primary_work is None:
             raise RuntimeError('桌面绘制窗口未覆盖主屏幕，已保留原桌面图标。')
+        self.primary_bounds = map_rect(self.primary_work, (0, 0), parent_origin)
+        self.charge_font = _load_font(max(12, round(14 * primary[3] / 96)))
         self.empty_frame = Image.new('RGBA', (1, 1))
         for icon, _ in self.rects:
             center = (round((icon[0] + icon[2]) / 2), round((icon[1] + icon[3]) / 2))
@@ -403,9 +456,6 @@ class BilliardsOverlay:
             info = win32api.GetMonitorInfo(monitor)
             dpi = next(m[3] for m in self.monitor_state if m[0] == info['Device'])
             self.fonts.append(_load_font(max(9, round(12 * dpi / 96))))
-        self.was_visible = win32gui.IsWindowVisible(self.listview)
-        if not self.was_visible:
-            raise RuntimeError('桌面图标当前已隐藏，请先在桌面菜单中显示图标。')
         self.font = _load_font(max(12, round(12 * window_dpi(self.listview) / 96)))
         self.classname = 'DesktopIconBilliardsOverlay'
         window_class = win32gui.WNDCLASS()
@@ -498,8 +548,6 @@ class BilliardsOverlay:
 
     def load_icon_sources(self):
         """Skip unreadable artwork, then clone only usable icons to the minimum count."""
-        import pywintypes
-
         loaded = []
         for index in priority_order(self.items):
             item = self.items[index]
