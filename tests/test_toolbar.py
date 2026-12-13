@@ -1,8 +1,7 @@
 """The compact toolbar and hotkeys must survive a withdrawn Tk window."""
-from types import SimpleNamespace
-
 import tkinter as tk
 import unittest
+from itertools import pairwise
 
 import win32con
 import win32gui
@@ -31,27 +30,54 @@ class ToolbarTests(unittest.TestCase):
         self.assertEqual(hotkeys.pending.get_nowait(), config.HOTKEY_ID)
         self.assertTrue(hotkeys.pending.empty())
 
-    def test_all_actions_are_visible_in_one_borderless_row(self):
+    def test_all_actions_are_visible_and_clickable_in_the_adaptive_toolbar(self):
+        self.root.attributes('-alpha', 0.)
+        self.root.tk.call('tk', 'scaling', 120 / 72)
         calls = []
-        names = ('restart', 'toggle_guide', 'toggle_rank', 'leaderboard', 'toggle_felt',
-                 'check_updates', 'donate', 'quit', 'open_credit')
+        actions = {'guide': 'toggle_guide', 'felt': 'toggle_felt', 'white': 'white_ball', 'sound': 'sound',
+                   'rank': 'toggle_rank', 'leaderboard': 'leaderboard', 'update': 'check_updates',
+                   'donate': 'donate', 'restart': 'restart', 'quit': 'quit'}
+        names = [*actions.values(), 'open_credit']
         callbacks = {name: lambda name=name: calls.append(name) for name in names}
-        panel = MainPanel(self.root, config.VERSION, callbacks, config.CREDIT)
+        panel = MainPanel(self.root, config.VERSION, callbacks, config.DOUYIN_CREDIT)
         self.root.update()
         self.assertTrue(self.root.overrideredirect())
-        self.assertEqual(set(panel.pills), {'restart', 'guide', 'rank', 'leaderboard', 'felt', 'update', 'donate', 'quit'})
-        self.assertLess(panel.pills['rank'].winfo_x(), panel.pills['leaderboard'].winfo_x())
-        self.assertLess(panel.pills['leaderboard'].winfo_x(), panel.pills['felt'].winfo_x())
-        credit = next(widget for widget in panel.shell.winfo_children()
-                      if isinstance(widget, tk.Label) and widget.cget('text') == config.CREDIT)
-        self.assertGreaterEqual(panel.pills['quit'].winfo_x(), credit.winfo_x() + credit.winfo_width())
-        positions = [pill.winfo_rooty() for pill in panel.pills.values()]
-        self.assertLessEqual(max(positions) - min(positions), 2)
-        for pill in panel.pills.values():
-            self.assertTrue(pill.winfo_ismapped())
-            pill._release(SimpleNamespace(x=1, y=1))
+        self.assertEqual(set(panel.pills), set(actions))
         self.assertNotIn('hide', panel.pills)
-        self.assertEqual(calls, list(names[:-1]))
+        credit = next(widget for widget in panel.groups
+                      if isinstance(widget, tk.Label) and widget.cget('text') == config.DOUYIN_CREDIT)
+        buttons = [panel.pills[key] for key in actions]
+        upper = [*buttons[:-2], credit]
+        lower = [*panel.counters[:-1], *buttons[-2:]]
+        for width in (1920, 640):
+            with self.subTest(width=width):
+                panel.fit_to_work_area((0, 0, width, 1040), 0, 0)
+                self.root.update_idletasks()
+                self.assertLessEqual(self.root.winfo_width(), width)
+                self.assertLessEqual(max(w.winfo_rooty() + w.winfo_height() for w in upper),
+                                     min(w.winfo_rooty() for w in lower))
+                for row in (upper, lower):
+                    for widget in row:
+                        self.assertTrue(widget.winfo_ismapped())
+                        x = widget.winfo_rootx() - self.root.winfo_rootx()
+                        y = widget.winfo_rooty() - self.root.winfo_rooty()
+                        self.assertGreaterEqual(min(x, y), 0)
+                        self.assertLessEqual(x + widget.winfo_width(), self.root.winfo_width())
+                        self.assertLessEqual(y + widget.winfo_height(), self.root.winfo_height())
+                    for left, right in pairwise(row):
+                        if left.winfo_rooty() + left.winfo_height() > right.winfo_rooty():
+                            self.assertLessEqual(left.winfo_rootx() + left.winfo_width(), right.winfo_rootx())
+                if width == 1920:
+                    for row in (buttons[:-2], buttons[-2:]):
+                        positions = [pill.winfo_rooty() for pill in row]
+                        self.assertLessEqual(max(positions) - min(positions), 2)
+                else:
+                    self.assertGreater(credit.winfo_rooty(), buttons[0].winfo_rooty() + buttons[0].winfo_height())
+                calls.clear()
+                for widget in (*buttons, credit):
+                    widget.event_generate('<ButtonPress-1>', x=1, y=1)
+                    widget.event_generate('<ButtonRelease-1>', x=1, y=1)
+                self.assertEqual(calls, names)
 
 
 if __name__ == '__main__':

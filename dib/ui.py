@@ -9,29 +9,29 @@ import subprocess
 import sys
 import threading
 import time
+import tkinter as tk
 import traceback
 import webbrowser
+from tkinter import messagebox, ttk
 
-import tkinter as tk
 import win32api
 import win32con
 from PIL import Image, ImageTk
-from tkinter import messagebox, ttk
 
 from . import config, diag
+from .audio import SoundPlayer
 from .display import dpi_context
 from .hotkeys import Hotkeys
 from .instance import acquire_instance, claim_instance_mutex, publish_version
-from .overlay import BilliardsOverlay
-from .panel import MainPanel, ResultDialog, format_duration, show_update_dialog
-from .paths import runtime_directory
 from .leaderboard import LeaderboardDialog
+from .overlay import BilliardsOverlay
+from .panel import MainPanel, ResultDialog, SoundDialog, format_duration, show_update_dialog
+from .paths import runtime_directory
 from .rank import RankApi, RankController, RankSettings, average_seconds, data_directory
 from .runner import BilliardsRunner
 from .shell import LayoutSession, ShellDesktop
-from .update import fetch_update, release_entries
+from .update import choose_notice, fetch_feed, mark_notice_seen, release_entries
 from .white_ball import WhiteBallDialog, read_texture
-
 
 RANK_CONSENT = (
     '开启后，每局清台时会向排名服务器提交：\n'
@@ -76,6 +76,8 @@ def describe_error(error):
 class DesktopBilliardsApp:
     """Own the Tk window, the layout journal and the animation runner."""
 
+    notices = None  # An update check may not have completed before the first round ends.
+
     def __init__(self, root, instance_handle):
         self.root = root
         self.instance_handle = instance_handle
@@ -107,6 +109,12 @@ class DesktopBilliardsApp:
         self.result_observation = None
         self.update_results = queue.SimpleQueue()
         self.settings = self.make_settings()
+        self.sound = SoundPlayer()
+        self.sound_dialog = None
+        self.sound_save = None
+        volume = self.settings.get('sound_volume')
+        self.sound_volume = volume if type(volume) is int and 1 <= volume <= 100 else 25
+        self.sound_enabled = self.settings.get('sound_enabled') is True
         self.white_ball_dialog = None
         self.white_texture = None
         self.white_texture_path = self.settings.path.parent / 'white-ball.png'
@@ -127,7 +135,7 @@ class DesktopBilliardsApp:
             'check_updates': lambda: self.check_updates(manual=True), 'donate': self.show_donation,
             'quit': self.close, 'toggle_felt': self.toggle_felt,
             'leaderboard': self.show_leaderboard,
-            'white_ball': self.show_white_ball,
+            'white_ball': self.show_white_ball, 'sound': self.show_sound,
             'open_credit': lambda: webbrowser.open(config.DOUYIN_URL),
         }, config.DOUYIN_CREDIT)
         publish_version(root, config.VERSION)
@@ -135,12 +143,13 @@ class DesktopBilliardsApp:
         self.count_title, self.count_value = panel.count_title, panel.count_value
         self.remaining_value = panel.remaining_value
         self.refresh_buttons()
+        self.apply_sound()
         root.protocol('WM_DELETE_WINDOW', self.close)
         root.bind('<Escape>', lambda event: self.close())
         self.place_window()
         self.hotkeys = Hotkeys()
         root.after(20, self.start)
-        root.after(1500, self.check_updates)
+        self.startup_check = root.after(1500, self.check_updates)
 
     @staticmethod
     def make_rank():
@@ -176,20 +185,13 @@ class DesktopBilliardsApp:
 
     # -- toolbar position --------------------------------------------------
     def place_window(self):
-        root = self.root
-        root.update_idletasks()
-        width, height = root.winfo_reqwidth(), root.winfo_reqheight()
-        monitor = win32api.MonitorFromPoint((0, 0), win32con.MONITOR_DEFAULTTOPRIMARY)
-        left, top, right, bottom = win32api.GetMonitorInfo(monitor)['Work']
         x, y = self.settings.get('bar_x'), self.settings.get('bar_y')
-        if not (isinstance(x, int) and isinstance(y, int)):
-            x, y = left + max(0, (right - left - width) // 2), top + 2
-        else:
+        if all(type(n) is int and -(2**31) <= n < 2**31 for n in (x, y)):
             monitor = win32api.MonitorFromPoint((x, y), win32con.MONITOR_DEFAULTTONEAREST)
-            left, top, right, bottom = win32api.GetMonitorInfo(monitor)['Work']
-        x = max(left, min(x, right - width))
-        y = max(top, min(y, bottom - height))
-        root.geometry(f'+{x}+{y}')
+        else:
+            x = y = None
+            monitor = win32api.MonitorFromPoint((0, 0), win32con.MONITOR_DEFAULTTOPRIMARY)
+        self.panel.fit_to_work_area(win32api.GetMonitorInfo(monitor)['Work'], x, y)
 
     def remember_position(self):
         if self.root.state() == 'normal':
@@ -252,19 +254,58 @@ class DesktopBilliardsApp:
         if self.runner is not None:
             self.runner.overlay.request_white_texture(texture)
 
+    def apply_sound(self):
+        audible = self.sound_enabled and self.felt_enabled
+        self.sound.set_volume(self.sound_volume if audible else 0)
+        self.refresh_sound_button()
+        if self.sound_dialog and self.sound_dialog.window.winfo_exists():
+            self.sound_dialog.refresh(self.sound_enabled, self.sound_volume, self.felt_enabled)
+
+    def refresh_sound_button(self):
+        self.sound_unavailable = self.sound.unavailable
+        audible = self.sound_enabled and self.felt_enabled
+        if audible:
+            label = '音效 异常' if self.sound_unavailable else '音效 开'
+        else:
+            label = '音效 静音' if self.sound_enabled else '音效 关'
+        self.panel.set_look('sound', label, 'on' if audible and not self.sound_unavailable else 'off')
+
+    def change_sound(self, enabled, volume):
+        self.sound_enabled = enabled and volume > 0
+        if volume > 0:
+            self.sound_volume = volume
+        self.apply_sound()
+        if self.sound_save is not None:
+            self.root.after_cancel(self.sound_save)
+        self.sound_save = self.root.after(250, self.save_sound)
+
+    def save_sound(self):
+        self.sound_save = None
+        self.settings.update(sound_enabled=self.sound_enabled, sound_volume=self.sound_volume)
+
+    def show_sound(self):
+        if self.sound_dialog and self.sound_dialog.window.winfo_exists():
+            self.sound_dialog.window.lift()
+            return
+        self.sound_dialog = SoundDialog(self.root, self.sound, self.change_sound, self.sound_enabled,
+                                        self.sound_volume, self.felt_enabled)
+
     def check_updates(self, manual=False):
         if self.closing or not self.panel.is_enabled('update'):
             return
+        if manual and self.startup_check is not None:
+            self.root.after_cancel(self.startup_check)
+        self.startup_check = None
         self.panel.set_look('update', '检查中…', enabled=False)
 
         def fetch():
             try:
-                info = fetch_update(config.UPDATE_URL, config.VERSION, source='manual' if manual else 'startup')
+                info, notices = fetch_feed(config.UPDATE_URL, config.VERSION, source='manual' if manual else 'startup')
             except Exception:
                 _write_log('update.log', traceback.format_exc())
-                self.update_results.put((False, None))
+                self.update_results.put((False, None, []))
             else:
-                self.update_results.put((True, info))
+                self.update_results.put((True, info, notices))
 
         threading.Thread(target=fetch, name='Billiards-update', daemon=True).start()
         self.root.after(100, self.finish_update_check, manual)
@@ -273,11 +314,13 @@ class DesktopBilliardsApp:
         if self.closing:
             return
         try:
-            success, info = self.update_results.get_nowait()
+            success, info, notices = self.update_results.get_nowait()
         except queue.Empty:
             self.root.after(100, self.finish_update_check, manual)
             return
         self.panel.set_look('update', '检查更新', enabled=True)
+        if success:
+            self.notices = notices
         if info:
             self.show_update(info)
         elif manual:
@@ -313,7 +356,7 @@ class DesktopBilliardsApp:
                 overlay.want_felt = self.felt_enabled
                 overlay.request_white_texture(self.white_texture)
             self.watchdog = self.spawn_watchdog()
-            self.runner = BilliardsRunner(overlay)
+            self.runner = BilliardsRunner(overlay, self.sound)
             self.runner.start()
             self.deadline = time.monotonic() + 30
             self.poll()
@@ -346,6 +389,10 @@ class DesktopBilliardsApp:
                     return
             if self.runner.error:
                 raise self.runner.error
+            if self.sound_enabled and self.felt_enabled:
+                self.sound.retry_if_stopped(self.sound_volume)
+                if self.sound.unavailable != self.sound_unavailable:
+                    self.refresh_sound_button()
             if not self.runner.shown.is_set():
                 if time.monotonic() > self.deadline:
                     raise RuntimeError('等待桌面恢复守护就绪超时。')
@@ -444,6 +491,7 @@ class DesktopBilliardsApp:
     def toggle_felt(self):
         """Show or hide the table frame and wallpaper panel, keeping the wastebaskets."""
         self.felt_enabled = not self.felt_enabled
+        self.apply_sound()
         self.stealth_announced = False
         self.settings.update(felt=self.felt_enabled)
         self.refresh_buttons()
@@ -576,6 +624,8 @@ class DesktopBilliardsApp:
         dialog = self.result_dialog
         try:
             if creating:
+                if self.toolbar_hidden:
+                    self.show_toolbar()
                 diag.log(f'result opening: serial={serial} root_state={self.root.state()}')
                 dialog = ResultDialog(self.root, {'again': self.play_again,
                                                  'enable_rank': self.enable_rank_from_dialog,
@@ -593,8 +643,19 @@ class DesktopBilliardsApp:
             if creating:
                 self.result_dialog = dialog
                 self.result_serial = serial
+                if self.notices:
+                    self.offer_notice(dialog)
                 diag.log(f'result created and rendered: serial={serial}')
             self.result_attempts = 0
+
+    def offer_notice(self, dialog):
+        """Announcements must never interfere with the result or be added on a rank refresh."""
+        try:
+            notice = choose_notice(self.notices, self.settings)
+            if notice and dialog.show_notice(notice['title'], lambda: webbrowser.open(notice['url'])):
+                mark_notice_seen(notice, self.settings)
+        except Exception:
+            _write_log('notice.log', traceback.format_exc())
 
     @staticmethod
     def open_credit():
@@ -646,6 +707,13 @@ class DesktopBilliardsApp:
                                    parent=self.root)
             return
         self.closing = True
+        try:
+            self.sound.close()
+        except Exception:
+            _write_log('audio.log', traceback.format_exc())
+        if self.sound_save is not None:
+            self.root.after_cancel(self.sound_save)
+            self.save_sound()
         self.rank.close()
         self.remember_position()
         self.hotkeys.close()

@@ -8,13 +8,14 @@ The main panel is a single borderless toolbar with all actions visible.
 from __future__ import annotations
 
 import os
+import time
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import ttk
 
 import win32api
 import win32con
 import win32gui
-
 from PIL import Image, ImageTk
 
 from . import card, diag
@@ -55,15 +56,21 @@ class Pill(tk.Label):
     """A flat button with hover feedback; ``set`` changes its text, look and availability."""
 
     def __init__(self, parent, text, command, kind='soft', *, bold=False, padx=12, pady=6):
+        border = min(1, padx, pady)
         super().__init__(parent, text=text, font=(FONT, 9, 'bold' if bold else 'normal'), cursor='hand2',
-                         padx=padx, pady=pady, bd=0)
+                         padx=padx - border, pady=pady - border, bd=0, highlightthickness=border,
+                         highlightcolor=ACCENT, takefocus=True)
         self.command = command
         self.kind = kind
         self.enabled = True
         self.hover = False
+        self.pressed = False
         self.bind('<Enter>', lambda event: self._hover(True))
         self.bind('<Leave>', lambda event: self._hover(False))
+        self.bind('<ButtonPress-1>', self._press)
         self.bind('<ButtonRelease-1>', self._release)
+        self.bind('<Return>', self._activate)
+        self.bind('<space>', self._activate)
         self._paint()
 
     def set(self, text=None, kind=None, enabled=None):
@@ -73,23 +80,39 @@ class Pill(tk.Label):
             self.kind = kind
         if enabled is not None:
             self.enabled = enabled
+            self.configure(takefocus=enabled)
         self._paint()
 
     def _hover(self, value):
         self.hover = value
         self._paint()
 
-    def _release(self, event):
-        inside = 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height()
-        if self.enabled and inside and self.command:
+    def _press(self, event):
+        if self.enabled:
+            self.pressed = True
+            self._paint()
+
+    def _activate(self, event):
+        if self.enabled and self.command:
             self.command()
+
+    def _release(self, event):
+        self.pressed = False
+        self._paint()
+        inside = 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height()
+        if inside:
+            self._activate(event)
 
     def _paint(self):
         background, hover, foreground = KINDS[self.kind]
         if not self.enabled:
-            self.configure(bg=KINDS['off'][0], fg='#5d726c', cursor='arrow')
+            self.configure(bg=KINDS['off'][0], highlightbackground=KINDS['off'][0], fg=MUTED, cursor='arrow')
             return
-        self.configure(bg=hover if self.hover else background, fg=foreground, cursor='hand2')
+        if self.pressed and self.hover:
+            background, foreground = TEXT, BG
+        elif self.hover:
+            background = hover
+        self.configure(bg=background, highlightbackground=background, fg=foreground, cursor='hand2')
 
 
 def configure_styles(root):
@@ -123,6 +146,9 @@ class MainPanel:
         root.overrideredirect(True)
         self.root = root
         self.pills = {}
+        self._pending_fit = None
+        self._fitting = False
+        self.drag_offset = None
         self.look = {key: dict(value) for key, value in self.DEFAULT_LOOK.items()}
         self.time_title = tk.StringVar(root, value='本局用时')
         self.time_value = tk.StringVar(root, value='00:00')
@@ -133,23 +159,25 @@ class MainPanel:
         self.shell = tk.Frame(root, bg=BG, padx=10, pady=8)
         self.shell.pack(fill='both', expand=True)
         self.shell.columnconfigure(1, weight=1)
-        grip = tk.Label(self.shell, text='⋮⋮', font=(FONT, 11), fg=MUTED, bg=BG, cursor='fleur')
-        grip.grid(row=0, column=0, rowspan=3, padx=(0, 12), sticky='ns')
-        self._draggable(grip)
+        self.grip = tk.Label(self.shell, text='⋮⋮', font=(FONT, 11), fg=MUTED, bg=BG, cursor='fleur')
+        self.grip.grid(row=0, column=0, rowspan=3, padx=(0, 12), sticky='ns')
+        self._draggable(self.grip)
         self._draggable(self.shell)
         functions = tk.Frame(self.shell, bg=BG)
         functions.grid(row=0, column=1, sticky='ew')
-        groups = []
+        functions.columnconfigure(0, weight=1)
+        self.groups = []
         for items in (
                 (('guide', '辅助线', 'toggle_guide', 'on'),
                  ('felt', '台面', 'toggle_felt', 'ghost'),
                  ('white', '白球外观', 'white_ball', 'ghost')),
+                (('sound', '音效 关', 'sound', 'off'),),
                 (('rank', '排名', 'toggle_rank', 'off'),
                  ('leaderboard', '排行榜', 'leaderboard', 'soft')),
                 (('update', '检查更新', 'check_updates', 'ghost'),
                  ('donate', '打赏', 'donate', 'gold'))):
             group = tk.Frame(functions, bg=BG)
-            groups.append(group)
+            self.groups.append(group)
             self._draggable(group)
             for key, text, command, kind in items:
                 look = self.look.get(key, {})
@@ -161,62 +189,235 @@ class MainPanel:
         if credit:
             link = tk.Label(functions, text=credit, font=(FONT, 8), fg=MUTED, bg=BG, cursor='hand2')
             link.bind('<ButtonRelease-1>', lambda event: callbacks['open_credit']())
-            groups.append(link)
-        root.update_idletasks()
-        monitor = win32api.MonitorFromPoint((root.winfo_rootx(), root.winfo_rooty()),
-                                           win32con.MONITOR_DEFAULTTONEAREST)
-        left, _, right, _ = win32api.GetMonitorInfo(monitor)['Work']
-        available = max(1, right - left - 64)
-        row = column = used = 0
-        for group in groups:
-            width = group.winfo_reqwidth() + 12
-            if used and used + width > available:
-                row, column, used = row + 1, 0, 0
-            group.grid(row=row, column=column, sticky='w', padx=(0, 12), pady=(0, 2))
-            column += 1
-            used += width
+            self.groups.append(link)
         separator = tk.Frame(self.shell, bg='#263d36', height=1)
         separator.grid(row=1, column=1, sticky='ew', pady=7)
         stats = tk.Frame(self.shell, bg=BG)
         stats.grid(row=2, column=1, sticky='ew')
+        stats.columnconfigure(0, weight=1)
         self._draggable(stats)
+        self.counters = []
         for title, value in ((self.time_title, self.time_value), (self.count_title, self.count_value),
                              (self.remaining_title, self.remaining_value)):
             box = tk.Frame(stats, bg=BG)
-            box.pack(side='left', padx=(0, 14))
+            self.counters.append(box)
+            box.bind('<Configure>', self._queue_fit)
             self._draggable(box)
             for variable, color, font in ((title, MUTED, (FONT, 8)), (value, TEXT, (NUMBERS, 11))):
                 label = tk.Label(box, textvariable=variable, font=font, fg=color, bg=BG)
                 label.pack(side='left', padx=(0, 5))
                 self._draggable(label)
-        self.pills['quit'] = Pill(stats, '退出', callbacks['quit'], 'soft', padx=10, pady=4)
+        actions = tk.Frame(stats, bg=BG)
+        self.counters.append(actions)
+        self.pills['quit'] = Pill(actions, '退出', callbacks['quit'], 'soft', padx=10, pady=4)
         self.pills['quit'].pack(side='right')
-        self.pills['restart'] = Pill(stats, '重新开始', callbacks['restart'], 'primary', bold=True, padx=10, pady=4)
+        self.pills['restart'] = Pill(actions, '重新开始', callbacks['restart'], 'primary', bold=True, padx=10, pady=4)
         self.pills['restart'].pack(side='right', padx=(0, 8))
-        root.update_idletasks()
+        self.refit()
+        root.bind('<Map>', lambda event: self._queue_fit() if event.widget is root else None, add='+')
+
+    @staticmethod
+    def _work_area(x, y):
+        monitor = win32api.MonitorFromPoint((x, y), win32con.MONITOR_DEFAULTTONEAREST)
+        return win32api.GetMonitorInfo(monitor)['Work']
+
+    @staticmethod
+    def _wrap(groups, available, gap, *, align_last=False):
+        # One grid column with individual offsets: a wide group on one line must
+        # not widen the first column of every other line.
+        row = used = 0
+        for group in groups:
+            width = group.winfo_reqwidth()
+            if used and used + width > available:
+                row, used = row + 1, 0
+            right = align_last and group is groups[-1]
+            group.grid(row=row, column=0, sticky='e' if right else 'w', padx=(used, 0), pady=(0, 2))
+            used += width + gap
+
+    def fit_to_work_area(self, work, x=None, y=None):
+        """Wrap before clamping so a saved position can move to a narrower monitor."""
+        if self._pending_fit is not None:
+            self.root.after_cancel(self._pending_fit)
+            self._pending_fit = None
+        left, top, right, bottom = work
+        self._fitting = True
+        try:
+            self.root.update_idletasks()
+            chrome = 2 * int(self.shell.cget('padx')) + self.grip.winfo_reqwidth() + 12
+            available = right - left - chrome
+            self._wrap(self.groups, available, 12)
+            self._wrap(self.counters, available, 14, align_last=True)
+            self.root.update_idletasks()
+        finally:
+            self._fitting = False
+        width, height = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
+        if x is None or y is None:
+            x, y = left + (right - left - width) // 2, top + 2
+        x = max(left, min(x, right - width))
+        y = max(top, min(y, bottom - height))
+        self.root.geometry(f'+{x}+{y}')
+        return x, y
+
+    def refit(self):
+        x, y = self.root.winfo_x(), self.root.winfo_y()
+        return self.fit_to_work_area(self._work_area(x, y), x, y)
+
+    def _queue_fit(self, event=None):
+        if (not self._fitting and self._pending_fit is None and self.drag_offset is None
+                and self.root.state() == 'normal'):
+            self._pending_fit = self.root.after_idle(self._fit_idle)
+
+    def _fit_idle(self):
+        self._pending_fit = None
+        if self.drag_offset is None and self.root.state() == 'normal':
+            self.refit()
 
     def _draggable(self, widget):
         widget.bind('<ButtonPress-1>', self._drag_start)
         widget.bind('<B1-Motion>', self._drag_move)
+        widget.bind('<ButtonRelease-1>', self._drag_end)
 
     def _drag_start(self, event):
         self.drag_offset = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
 
     def _drag_move(self, event):
+        if self.drag_offset is None:
+            return
         x, y = self.drag_offset
         self.root.geometry(f'+{event.x_root - x}+{event.y_root - y}')
 
+    def _drag_end(self, event):
+        if self.drag_offset is not None:
+            dx, dy = self.drag_offset
+            self.drag_offset = None
+            work = self._work_area(event.x_root, event.y_root)
+            self.fit_to_work_area(work, event.x_root - dx, event.y_root - dy)
+
     def set_look(self, key, text=None, kind=None, enabled=None):
         look = self.look.setdefault(key, {})
+        resized = text is not None and text != look.get('text')
         for name, value in (('text', text), ('kind', kind), ('enabled', enabled)):
             if value is not None:
                 look[name] = value
         pill = self.pills.get(key)
         if pill is not None and pill.winfo_exists():
             pill.set(text, kind, enabled)
+            if resized:
+                self._queue_fit()
 
     def is_enabled(self, key):
         return self.look.get(key, {}).get('enabled', True)
+
+
+class SoundDialog:
+    """Change the game's own volume. Muting preserves the last non-zero position."""
+
+    def __init__(self, root, player, on_change, enabled, volume, felt):
+        self.on_change = on_change
+        self.player = player
+        self.preview_job = None
+        self.window = top = tk.Toplevel(root)
+        top.withdraw()
+        top.title('台球音效')
+        top.transient(root)
+        top.configure(bg=BG)
+        top.resizable(False, False)
+        top.bind('<Escape>', lambda event: self.close())
+        top.protocol('WM_DELETE_WINDOW', self.close)
+        top.iconbitmap(str(card.LOGO.with_suffix('.ico')))
+        pad = round(14 * top.winfo_fpixels('1i') / 96)
+        shell = tk.Frame(top, bg=BG, padx=pad, pady=pad)
+        shell.pack(fill='both', expand=True)
+        row = tk.Frame(shell, bg=BG)
+        row.pack(fill='x')
+        self.toggle = Pill(row, '', self._toggle, padx=12)
+        self.toggle.pack(side='right')
+        tk.Label(row, text='音效音量', font=(FONT, 10, 'bold'), fg=TEXT, bg=BG).pack(side='left')
+        self.level = tk.Label(row, font=(NUMBERS, 11), fg=ACCENT, bg=BG)
+        self.level.pack(side='left', padx=8)
+        self.value = tk.IntVar(top, volume)
+        self.slider = tk.Scale(shell, variable=self.value, from_=0, to=100, resolution=1,
+                               orient='horizontal', showvalue=False, takefocus=True,
+                               bg=ACCENT, activebackground='#88ebcb', troughcolor='#29443c',
+                               relief='flat', sliderrelief='flat', borderwidth=0, cursor='hand2',
+                               width=pad, length=pad * 20, sliderlength=pad, highlightthickness=1,
+                               highlightbackground=BG, highlightcolor=TEXT, command=self._adjust)
+        self.slider.pack(fill='x', pady=pad)
+        lower = tk.Frame(shell, bg=BG)
+        lower.pack(fill='x')
+        self.preview = Pill(lower, '试听', self._preview, 'soft')
+        self.preview.pack(side='right')
+        self.hint = tk.Label(lower, font=(FONT, 8), anchor='w', bg=BG, fg=MUTED)
+        self.hint.pack(side='left', fill='x', expand=True)
+        self.refresh(enabled, volume, felt)
+        top.tk.call('tk::PlaceWindow', str(top), 'widget', str(root))
+        top.deiconify()
+        self.slider.focus_set()
+        self._check_device()
+
+    def refresh(self, enabled, volume, felt):
+        self.enabled, self.volume, self.felt = enabled, volume, felt
+        if not (enabled and felt):
+            self._stop_preview()
+        self.toggle.set('关闭音效' if enabled else '开启音效', 'on' if enabled else 'primary')
+        self.level.configure(text=f'{volume}%' if enabled else '已关闭')
+        self.value.set(volume if enabled else 0)
+        self.preview.set(enabled=enabled and felt and self.preview_job is None)
+        self._hint()
+
+    def _hint(self):
+        if not self.felt:
+            message = '隐藏台面期间静音'
+        elif not self.enabled:
+            message = '拖动滑块即可开启'
+        elif self.player.unavailable:
+            message = '音效不可用，点试听重试'
+        else:
+            message = '仅调节本游戏音量'
+        self.hint.configure(text=message)
+
+    def _check_device(self):
+        self._hint()
+        self.device_job = self.window.after(500, self._check_device)
+
+    def close(self):
+        self.window.after_cancel(self.device_job)
+        self._stop_preview()
+        self.window.destroy()
+
+    def _stop_preview(self):
+        if self.preview_job is not None:
+            self.window.after_cancel(self.preview_job)
+            self.preview_job = None
+
+    def _toggle(self):
+        self.on_change(not self.enabled, self.volume)
+
+    def _adjust(self, value):
+        level = int(value)
+        if level != (self.volume if self.enabled else 0):
+            self.on_change(level > 0, level)
+
+    def _preview(self, step=0):
+        if step == 0 and self.player.unavailable:
+            if not self.player.set_volume(self.volume):
+                self._hint()
+                return
+        sequence = (('cue', .85, 150), ('ball', .78, 230), ('rail', .31, 270), ('pocket', .45, 510))
+        if step == len(sequence):
+            self.preview_job = None
+            self.preview.set('试听', enabled=True)
+            return
+        kind, strength, delay = sequence[step]
+        self.preview.set(enabled=False)
+        if kind == 'ball':
+            # A short rack scatter, using the same timing path as the live table.
+            now = time.perf_counter()
+            hits = ((0., strength), (.005, .62), (.012, .43), (.021, .32), (.032, .24), (.047, .13))
+            self.player.play_batch([(kind, level, now + offset, i) for i, (offset, level) in enumerate(hits)])
+        else:
+            self.player.play(kind, strength)
+        self.preview_job = self.window.after(delay, self._preview, step + 1)
 
 
 class ResultDialog:
@@ -237,6 +438,7 @@ class ResultDialog:
         self.photo = None
         self.last = None
         self.folder = None
+        self.notice = None
         self.root = root
         self.top = tk.Toplevel(root)
         try:
@@ -273,7 +475,7 @@ class ResultDialog:
             share.columnconfigure(column, weight=1, uniform='actions')
             Pill(share, text, command, kind, bold=kind == 'primary', padx=8, pady=11).grid(
                 row=0, column=column, sticky='ew', padx=(0 if column == 0 else 6, 0 if column == 2 else 6))
-        status = self.status = tk.Frame(shell, bg=BG, height=30)
+        status = self.status = tk.Frame(shell, bg=BG, height=max(30, round(share.winfo_fpixels('1i') * .28)))
         status.pack_propagate(False)
         self.feedback_text = tk.StringVar(top)
         self.feedback = tk.Label(status, textvariable=self.feedback_text, font=(FONT, 8), fg=MUTED, bg=BG,
@@ -287,6 +489,49 @@ class ResultDialog:
         top.update_idletasks()
         self._fit_screen(root)
         top.lift()
+
+    def show_notice(self, title, open_link):
+        """Only the result window owns this row. The saved image stays untouched."""
+        if self.notice is not None or not self.alive():
+            return False
+        row = self.notice = tk.Frame(self.status.master, bg=CARD, padx=6, pady=3)
+        row.columnconfigure(1, weight=1)
+        size = round(15 * row.winfo_fpixels('1i') / 96)
+        spark = tk.Canvas(row, width=size, height=size, bg=CARD, highlightthickness=0)
+        spark.grid(row=0, column=0, padx=(4, 0))
+        for dx, dy in ((0, 1), (1, 0), (.68, .68), (.68, -.68)):
+            for sign in (-1, 1):
+                spark.create_line(*(size * (.5 + sign * distance * offset)
+                                    for distance in (.17, .48) for offset in (dx, dy)), fill=GOLD, width=1.5)
+        self.notice_title = title
+        self.notice_text = tk.Label(row, text=title, font=(FONT, 9), fg=TEXT, bg=CARD,
+                                    width=1, anchor='w', bd=0, padx=0)
+        self.notice_text.grid(row=0, column=1, sticky='ew', padx=7)
+
+        def open_once():
+            link.set(enabled=False)
+            try:
+                if open_link():
+                    self.dismiss_notice()
+                    return
+            except (OSError, RuntimeError) as error:
+                diag.log(f'notice: browser launch failed: {error}')
+            link.set('重试 ↗', enabled=True)
+            self._say('打开失败，请检查默认浏览器设置', WARN)
+
+        link = Pill(row, '看看 ↗', open_once, 'on', padx=10, pady=5)
+        link.grid(row=0, column=2, padx=4)
+        Pill(row, '收起', self.dismiss_notice, 'ghost', padx=7, pady=5).grid(row=0, column=3)
+        row.pack(fill='x', padx=12, pady=(0, 10))
+        self.top.update_idletasks()
+        self._fit_screen(self.root)
+        return self.notice is not None and row.winfo_ismapped()
+
+    def dismiss_notice(self):
+        self.notice.destroy()
+        self.notice = None
+        self.top.update_idletasks()
+        self._fit_screen(self.root)
 
     def _fit_screen(self, root):
         # Use the toolbar's monitor and its work area (excluding the taskbar),
@@ -303,8 +548,12 @@ class ResultDialog:
         extra_h = top.winfo_reqheight() - self.photo.height() + border_h
         scale = min(1, (right - left - extra_w - 32) / self.PREVIEW[0],
                     (bottom - upper - extra_h - 32) / self.PREVIEW[1])
+        if self.notice is not None and scale < .35:
+            self.dismiss_notice()
+            return
         self.preview_size = (max(1, int(self.PREVIEW[0] * scale)), max(1, int(self.PREVIEW[1] * scale)))
-        frame = self.image.resize(self.preview_size, Image.Resampling.LANCZOS) if self.image else Image.new('RGB', self.preview_size, CARD)
+        frame = (self.image.resize(self.preview_size, Image.Resampling.LANCZOS) if self.image
+                 else Image.new('RGB', self.preview_size, CARD))
         self.photo = ImageTk.PhotoImage(frame, master=top)
         self.preview.configure(image=self.photo)
         top.update_idletasks()
@@ -312,6 +561,14 @@ class ResultDialog:
         x = left + max(0, (right - left - width) // 2)
         y = upper + max(0, (bottom - upper - height) // 2)
         top.geometry(f'+{x}+{y}')
+        if self.notice is not None:
+            top.update_idletasks()
+            face = tkfont.Font(font=self.notice_text.cget('font'))
+            room = self.notice_text.winfo_width()
+            label = self.notice_title
+            while label and face.measure(label + ('…' if label != self.notice_title else '')) > room:
+                label = label[:-1]
+            self.notice_text.configure(text=label + ('…' if label != self.notice_title else ''))
 
     def alive(self):
         return self.top is not None and self.top.winfo_exists()
@@ -342,7 +599,7 @@ class ResultDialog:
 
     def _layout_status(self):
         if self.feedback_text.get() or (self.last and self.last['rank']['phase'] == 'off'):
-            self.status.pack(fill='x', padx=12, pady=(0, 8))
+            self.status.pack(fill='x', padx=12, pady=(0, 8), before=self.notice)
         else:
             self.status.pack_forget()
         self.top.update_idletasks()
