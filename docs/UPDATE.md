@@ -29,7 +29,7 @@ $env:DIB_UPDATE_URL = 'https://staging.example.com/desktop-icon-billiards/update
 
 ## JSON 格式
 
-顶层固定三个必填字段，`history` 为可选字段。完整示例见仓库根目录的 `update.example.json`。
+顶层固定三个必填字段，`history`、`date` 和 `notices` 为可选字段。完整示例见仓库根目录的 `update.example.json`。
 
 ```json
 {
@@ -49,6 +49,7 @@ $env:DIB_UPDATE_URL = 'https://staging.example.com/desktop-icon-billiards/update
 | `notes` | 是 | 字符串 | 最新版更新说明，最多 4000 字符，换行写 `\n`。 |
 | `history` | 否 | 数组 | 旧版本说明，仅用于界面展示；每项包含 `version` 和 `notes` 两个字符串。 |
 | `date` | 否 | 字符串 | 发布时间，格式 `YYYY-MM-DD HH:MM`，按北京时间记录；也兼容只有日期的 `YYYY-MM-DD`。历史条目也可携带。缺失或非法时不显示，旧客户端忽略该字段。 |
+| `notices` | 否 | 数组 | 清台后可展示的单行公告。只读顶层，不从历史版本中提取。 |
 
 约定：
 
@@ -58,6 +59,27 @@ $env:DIB_UPDATE_URL = 'https://staging.example.com/desktop-icon-billiards/update
 - 0.2.3 起，说明支持轻量 Markdown：`#`～`###` 标题、`**加粗**`、无序/有序列表、行内代码和 `> 引用`。窗口直接展示本次及全部已获取的历史更新，按版本分段，正文可滚动。
 - 不解析 HTML、不加载图片、不执行脚本；其他未支持的语法按文本显示。旧客户端仍将说明作为纯文本显示，字段格式和长度限制不变。
 - 顶层结构不要改成数组，字段名和类型也不要改，否则旧客户端无法识别。
+
+## 清台公告
+
+启动和手动检查更新时，客户端从同一份响应读取公告。即使没有新版也能取得公告，不增加请求，不触发更新弹窗。
+只发布公告时，保留版本号、下载链接和更新说明，修改顶层 `notices` 即可。要撤下全部公告，可删除该字段或改成空数组。
+旧客户端会忽略此字段。包含公告的新版客户端也能使用没有公告的旧更新源。
+
+每项的格式见 `update.example.json`。缺少必填字段、字段格式错误或链接不符合限制的条目会被忽略，不影响正常更新。
+
+| 字段 | 必填 | 规则 |
+| --- | --- | --- |
+| `id` | 是 | 唯一编号，1～64 个字符。以 ASCII 字母或数字开头，其余可用 ASCII 字母、数字、点、下划线和连字符。修改标题或调整顺序时保持编号不变。 |
+| `title` | 是 | 1～32 个可打印字符，不能全为空格。用“新作 · 桌面烟花”这样的简短单行纯文本，不解析标记，不加载远程图片。 |
+| `url` | 是 | 仅接受 `https://go.liuxiaogang.com/iconfire`、`https://go.liuxiaogang.com/zmtq` 或 `https://github.com/liuxiaogang-com/<仓库名>`。仓库名以 ASCII 字母或数字开头，可含下划线和连字符，最长 100 个字符。不得带凭据、端口、额外路径、尾斜线、查询参数或片段。 |
+| `date` | 是 | 北京时间，`YYYY-MM-DD HH:MM` 或 `YYYY-MM-DD`。到达发布时间才可显示，仅填日期表示当天零点。 |
+| `expires` | 否 | 同上，填到分钟时该分钟内仍有效。只填日期时有效至当天结束，省略则不自动过期。 |
+| `pinned` | 否 | 布尔值，默认 `false`。先选置顶项，再按发布时间从新到旧选择，时间相同取排列靠前的一条。 |
+
+客户端在清台时选择一条未展示且仍有效的公告。展示成功后，在用户设置 `ui.json` 里记录编号和本机日期。
+同一编号只展示一次，每个本机自然日最多展示一条，重启仍生效。清除本地设置会同时清除这些记录。
+只有用户点击才通过浏览器打开链接。发布前需核对短链当前指向的项目主页，避免直接指向下载文件。
 
 ## 硬性限制
 
@@ -89,7 +111,7 @@ $env:DIB_UPDATE_URL = 'https://staging.example.com/desktop-icon-billiards/update
    文件名保持 `DesktopIconBilliards-<version>-win-x64.exe` 格式。
 4. 更新 JSON：把上一版顶层的 `version` 和 `notes` 移到 `history` 最前面，再写入新的
    `version`、`download_url`、`notes`。`download_url` 填本次 CNB 镜像的下载链接。
-5. 校验 JSON：能正常解析、版本号合法、整个文件不超过 65536 字节。
+5. 每次上线前，包括仅更新公告时，确认 JSON 能正常解析、版本号合法，含公告和历史记录的整个 UTF-8 文件不超过 65536 字节。
 6. 用旧版本客户端验证：启动后能看到新版本号与说明，「去更新」能打开正确的下载地址，
    取消后照常游戏。预发布源用 `DIB_UPDATE_URL` 验证，不要为此改代码。
 7. 上线后保留历史说明，不要清空 `history`。

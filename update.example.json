@@ -2,6 +2,16 @@
   "version": "0.1.1",
   "download_url": "https://cnb.cool/liuxiaogang/desktop-icon-billiards/-/releases/download/v0.1.1/DesktopIconBilliards-0.1.1-win-x64.exe",
   "notes": "修复高 DPI 缩放下瞄准线相对桌面图标偏移的问题。\n完善白球落袋后手动摆球与重开球局的流程，退出时桌面图标恢复更稳定。\n检查更新在无网络时不再长时间等待，失败也不会影响游戏。",
+  "notices": [
+    {
+      "id": "iconfire-launch",
+      "title": "新作 · 桌面烟花",
+      "url": "https://go.liuxiaogang.com/iconfire",
+      "date": "2026-12-13 10:00",
+      "expires": "2027-01-15",
+      "pinned": true
+    }
+  ],
   "history": [
     {
       "version": "0.1.0",

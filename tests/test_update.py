@@ -1,10 +1,22 @@
 import json
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from dib.update import (MAX_FEED_BYTES, fetch_update, parse_update, release_entries, version_tuple)
+from dib.rank import RankSettings
+from dib.update import (
+    MAX_FEED_BYTES,
+    choose_notice,
+    fetch_feed,
+    fetch_update,
+    mark_notice_seen,
+    parse_update,
+    release_entries,
+    version_tuple,
+)
 
 
 def feed(**overrides):
@@ -110,11 +122,31 @@ class ReleaseEntriesTests(unittest.TestCase):
         history = [{'version': f'0.0.{index}', 'notes': 'n'} for index in range(50)]
         self.assertEqual(len(release_entries(feed(history=history))), 21)
 
+    def test_notice_priority_and_limits_survive_restart(self):
+        base = {'title': '新作 · 桌面烟花', 'url': 'https://go.liuxiaogang.com/iconfire', 'date': '2020-01-01'}
+        notices = [
+            dict(base, id='old', date='2019-12-31'),
+            dict(base, id='recent', date='2021-01-01 10:30'),
+            dict(base, id='future', date='2099-01-01', pinned=True),
+            dict(base, id='expired', date='2022-01-01', expires='2022-01-02', pinned=True),
+            dict(base, id='pinned', pinned=True),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'ui.json'
+            settings = RankSettings(path)
+            selected = choose_notice(notices, settings)
+            self.assertEqual(selected['id'], 'pinned')
+            mark_notice_seen(selected, settings)
+            self.assertIsNone(choose_notice(notices, RankSettings(path)))
+            settings.update(notice_day='2020-01-01')
+            self.assertEqual(choose_notice(notices, RankSettings(path))['id'], 'recent')
+
 
 class _FeedHandler(BaseHTTPRequestHandler):
     payload = b'{}'
 
     def do_GET(self):  # noqa: N802 - http.server API
+        self.server.request_count = getattr(self.server, 'request_count', 0) + 1
         self.server.request_path = self.path
         self.send_response(200)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
@@ -142,6 +174,24 @@ class FetchUpdateTests(unittest.TestCase):
         _FeedHandler.payload = encoded(feed())
         result = fetch_update(self.url, '0.1.0', allow_insecure=True)
         self.assertEqual(result['version'], '0.2.0')
+
+    def test_current_version_gets_safe_notices_with_one_request(self):
+        notice = {'id': 'new', 'title': '新作 · 桌面烟花', 'url': 'https://github.com/liuxiaogang-com/iconfire',
+                  'date': '2020-01-01'}
+        invalid = [dict(notice, url=url) for url in (
+            'http://go.liuxiaogang.com/iconfire', 'https://go.liuxiaogang.com.evil.example/iconfire',
+            'https://user@go.liuxiaogang.com/iconfire', 'https://go.liuxiaogang.com/iconfire?to=other',
+            'https://go.liuxiaogang.com/iconfire\n', 'https://go.liuxiaogang.com/%2e%2e/other',
+            'https://github.com/other/iconfire', 'https://github.com/liuxiaogang-com/iconfire/releases',
+        )]
+        invalid.extend([None, dict(notice, pinned='false'), dict(notice, title='a\nb'),
+                        dict(notice, expires='2026-02-30'), dict(notice, id=[])])
+        _FeedHandler.payload = encoded(feed(notices=[*invalid, notice]))
+        release, notices = fetch_feed(self.url, '0.2.0', allow_insecure=True)
+        self.assertEqual(self.server.request_count, 1)
+        self.assertIsNone(release)
+        self.assertEqual(choose_notice(notices, {}), notice)
+        self.assertEqual(parse_update(_FeedHandler.payload, '0.1.0')['version'], '0.2.0')
 
     def test_http_is_rejected_in_production_mode(self):
         _FeedHandler.payload = encoded(feed())
