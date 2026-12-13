@@ -15,8 +15,9 @@ FRAME_SECONDS = 1 / 60
 class BilliardsRunner:
     """Own the overlay windows, tablet input polling and repaint loop."""
 
-    def __init__(self, overlay):
+    def __init__(self, overlay, sound=None):
         self.overlay = overlay
+        self.sound = sound
         self.prepared = threading.Event()
         self.shown = threading.Event()
         self.stopping = threading.Event()
@@ -54,6 +55,8 @@ class BilliardsRunner:
 
     def stop(self):
         self.stopping.set()
+        if self.thread.ident is None:
+            return  # Thread.start() failed before the overlay could run.
         self.thread.join(5)
         if self.thread.is_alive():
             raise RuntimeError('动画线程尚未退出，请稍后再次停止。')
@@ -66,7 +69,11 @@ class BilliardsRunner:
         try:
             # Tk may change the UI thread DPI context; match native desktop coordinates.
             self.overlay.prepare()
-            self.overlay.table.snapshot_sink = self.publish_snapshot
+            table = self.overlay.table
+            table.snapshot_sink = self.publish_snapshot
+            contacts = []
+            if self.sound is not None:
+                table.sound_sink = lambda kind, level: contacts.append((kind, level, *table.sound_contact))
             self.publish_snapshot(self.overlay.table.snapshot())
             self.prepared.set()
             last = time.perf_counter()
@@ -77,7 +84,14 @@ class BilliardsRunner:
                         self.shown.set()
                         last = now
                 if self.shown.is_set():
+                    serial, paused = table.round_serial, table.paused_at
                     self.overlay.draw(now, min(0.05, now - last))
+                    if self.sound is not None:
+                        if table.round_serial != serial or (paused is None and table.paused_at is not None):
+                            self.sound.clear()
+                        elif contacts:
+                            self.sound.play_batch(contacts)
+                        contacts.clear()
                     self.publish_snapshot(self.overlay.table.snapshot())
                 last = now
                 win32gui.PumpWaitingMessages()

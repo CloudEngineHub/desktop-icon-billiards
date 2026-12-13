@@ -54,6 +54,7 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[(icon_path, 'assets'), (os.path.join(base_dir, 'assets', 'donation.jpg'), 'assets'),
+           (os.path.join(base_dir, 'assets', 'sounds', '*.wav'), 'assets/sounds'),
            (os.path.join(base_dir, 'assets', 'desktop-icon-billiards.png'), 'assets')],
     hiddenimports=[
         # app.pyw dispatches --watchdog to this module from inside main(); list

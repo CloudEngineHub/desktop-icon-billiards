@@ -54,6 +54,18 @@ def finish(game):
 
 
 class RoundSnapshotTests(unittest.TestCase):
+    def test_failed_animation_thread_start_still_allows_desktop_restore(self):
+        app = object.__new__(DesktopBilliardsApp)
+        app.runner = runner = BilliardsRunner(SimpleNamespace())
+        app.session = session = Mock()
+        with patch.object(runner.thread, 'start', side_effect=RuntimeError("can't start new thread")):
+            with self.assertRaisesRegex(RuntimeError, "can't start new thread"):
+                runner.start()
+        app.restore()
+        self.assertIsNone(app.runner)
+        session.restore.assert_called_once_with()
+        self.assertIsNone(app.session)
+
     def test_restart_between_state_and_serial_reads_cannot_consume_the_new_result(self):
         game = BilliardsMotion((0, 0, 1920, 1080), [(64, 64)] * 15)
         overlay = SimpleNamespace(table=game, ball_info='15 icons', request_restart=Mock())

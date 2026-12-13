@@ -79,6 +79,9 @@ class BilliardsMotion:
         # Counts every (re)started round so observers can tell rounds apart.
         self.round_serial = 0
         self.snapshot_sink = None
+        self.sound_sink = None
+        self._substep_end = 0.
+        self.sound_contact = (0., None)
         self.reset()
 
     def reset(self):
@@ -225,6 +228,13 @@ class BilliardsMotion:
     def _shot_speed(self, power):
         return self.height * (.12 + 3.05 * max(0, min(1, power))) * 1.58
 
+    def _sound(self, kind, speed, source=None, before_end=0.):
+        """Scale impact speed against a full shot so it sounds the same at any resolution."""
+        if self.sound_sink is not None:
+            # The runner reads the time and identity synchronously, before the next contact.
+            self.sound_contact = (self._substep_end - before_end, source)
+            self.sound_sink(kind, min(1., speed / self._shot_speed(1.)))
+
     def cue(self):
         if self.state not in ('ready', 'stroke'):
             return None
@@ -370,10 +380,13 @@ class BilliardsMotion:
             self.white.vy = self.aim[1] * self.power
             self.state = 'rolling'
             dt = self.stroke - .082
+            self._substep_end = now - dt
+            self._sound('cue', self.power)
         speed = max((math.hypot(body.vx, body.vy) for body in self.active_bodies()), default=0)
         steps = max(1, math.ceil(dt * max(180, speed / max(.5, self.white_radius) * 1.7)))
         h = dt / steps
-        for _ in range(steps):
+        for substep in range(steps):
+            self._substep_end = now - (steps - substep - 1) * h
             motion = {}
             for index, body in enumerate(self.bodies):
                 if index in self.sunk:
@@ -389,6 +402,7 @@ class BilliardsMotion:
                 body.y += body.vy * h
                 if pocket is not None:
                     self.sunk.add(index)
+                    self._sound('pocket', speed, index)
                     if index == 0:
                         self.white_sunk = True
                     else:
@@ -499,6 +513,7 @@ class BilliardsMotion:
                 if (position < low and speed < 0) or (position > high and speed > 0):
                     setattr(body, velocity, -speed * RAIL_REBOUND)
                     body.impact = max(body.impact, min(.23, abs(speed) / self.height * .25))
+                    self._sound('rail', abs(speed), (id(body), axis))
 
     def _collisions(self, bodies, dt=0., motion=None):
         # Nearby buckets keep the number of tested pairs low on crowded desktops.
@@ -560,6 +575,7 @@ class BilliardsMotion:
         b.impact = max(b.impact, impact)
         a.angle -= ny * impact * 95
         b.angle += ny * impact * 95
+        self._sound('ball', impulse, (id(a), id(b)), dt - hit_time if contact_normal is not None else 0.)
 
     def _poses(self):
         result = []
